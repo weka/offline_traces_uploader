@@ -187,14 +187,22 @@ func TestUploadStreamReaderErrorAborts(t *testing.T) {
 }
 
 // localShell swaps ssh for a local bash so the remote side can be scripted.
+// tarCmd replaces the whole remote stream command (file list on stdin); ""
+// keeps the real streamScript.
 func localShell(t *testing.T, tarCmd string) {
-	oldSSH, oldTar := sshCommand, remoteTarCmd
+	oldSSH, oldStream := sshCommand, remoteStream
 	sshCommand = func(ctx context.Context, host, remote string) *exec.Cmd {
 		return exec.CommandContext(ctx, "bash", "-c", remote)
 	}
-	remoteTarCmd = tarCmd
-	t.Cleanup(func() { sshCommand, remoteTarCmd = oldSSH, oldTar })
+	if tarCmd != "" {
+		remoteStream = func(priv string, files []string) (string, string) {
+			return tarCmd, strings.Join(files, "\n") + "\n"
+		}
+	}
+	t.Cleanup(func() { sshCommand, remoteStream = oldSSH, oldStream })
 }
+
+const testGuard = int64(3) << 30
 
 func tempFiles(t *testing.T, n, size int) []string {
 	dir := t.TempDir()
@@ -214,7 +222,7 @@ func TestStreamHostStallIsDetected(t *testing.T) {
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	start := time.Now()
-	_, _, err := streamHostIntoTar(context.Background(), tw, "p/", "h1", files, 2*time.Second, nil)
+	_, _, err := streamHostIntoTar(context.Background(), tw, "p/", "h1", hostEnv{}, files, 2*time.Second, testGuard, nil)
 	if !errors.Is(err, errStalled) {
 		t.Fatalf("want errStalled, got %v", err)
 	}
@@ -226,7 +234,7 @@ func TestStreamHostStallIsDetected(t *testing.T) {
 func TestStreamHostEmptyStreamIsAnError(t *testing.T) {
 	localShell(t, "echo 'sudo: a password is required' >&2; exit 1")
 	var buf bytes.Buffer
-	_, _, err := streamHostIntoTar(context.Background(), tar.NewWriter(&buf), "p/", "h1", []string{"/x"}, 5*time.Second, nil)
+	_, _, err := streamHostIntoTar(context.Background(), tar.NewWriter(&buf), "p/", "h1", hostEnv{}, []string{"/x"}, 5*time.Second, testGuard, nil)
 	if err == nil || !strings.Contains(err.Error(), "password is required") {
 		t.Fatalf("an empty stream must fail with the remote's stderr, got %v", err)
 	}
@@ -238,11 +246,11 @@ func TestUploadHostSlowUplinkIsNotAStall(t *testing.T) {
 	f := newFakeOCI()
 	f.partDelay = 700 * time.Millisecond // slow uplink: ~6 s for the host
 	c := testClient(t, f)
-	o := opts{stall: 1 * time.Second, inflight: 1, partMiB: 8}
+	o := opts{stall: 1 * time.Second, inflight: 1, partMiB: 8, guardGiB: 3}
 	p := hostPlan{name: "h1", files: files, est: 4 << 20}
 	var all int64
 	// part size floor is 8 MiB in the flag; force small parts for the test
-	n, err := uploadHostWithPart(o, c, "cust/d/", "weka-traces-c-s/", p, &all, 512<<10)
+	n, err := uploadHostWithPart(context.Background(), o, c, "cust/d/", "weka-traces-c-s/", p, &all, 512<<10)
 	if err != nil {
 		t.Fatalf("a slow uplink must not count as a stalled host: %v", err)
 	}

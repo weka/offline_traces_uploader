@@ -27,6 +27,11 @@ sudo ./offline_traces_uploader -last 60m \
 sudo ./offline_traces_uploader -from-freeze -estimate
 ```
 
+> **v0.2.0 users: upgrade.** On hosts with sudo I/O logging (`Defaults
+> log_output`), v0.2.0's remote `sudo tar` was copied into
+> `/var/log/sudo-io` and could fill `/var/log` on the backends. v0.2.1 never
+> passes trace data through sudo and stops itself if a host's disk shrinks.
+
 ## What happens during an upload (v0.2+)
 
 - Every host streams **directly** into its own object at WEKA, a few hosts at a
@@ -41,7 +46,26 @@ sudo ./offline_traces_uploader -from-freeze -estimate
   the same upload (`-drop`).
 - Every WEKA CLI call and every ssh has a deadline; a sick cluster can slow the
   tool down but not hang it.
-- Exit codes: `0` all hosts uploaded, `3` partial (re-run command printed), `1` error.
+- Exit codes: `0` all hosts uploaded, `3` partial (re-run command printed),
+  `4` stopped by the disk guard, `1` error.
+
+## Safety on the backends (v0.2.1+)
+
+- **Nothing is written on the backends being read** beyond a private temp dir
+  holding a named pipe and the file list (kilobytes, removed on exit).
+- **Trace data never passes through sudo.** When the ssh login is not root,
+  only the small file-listing commands run under sudo; the remote `tar` writes
+  into a named pipe that the unprivileged session reads. Hosts with sudo I/O
+  logging (`log_output`) keep only those listings, not the traces.
+- **Preflight per host** before anything is copied: root or sudo login, sudo
+  I/O logging on or off, free space on `/`, `/var/log`, `/tmp`, `/opt/weka`.
+  A login shell that records the session (tlog) is refused.
+- **Disk guard:** every 5 s per streaming host. If any of those filesystems
+  loses more than `-disk-guard-gib` (3 GiB) while the host streams, the whole
+  run stops (exit `4`). Do not rerun; send WEKA the output.
+- **Size cap:** runs over `-max-gib` (100 GiB) are refused. Pick the hosts
+  that matter (`-hosts`) and the shortest window around the event; raise the
+  cap only when WEKA asked for the full set.
 
 ## Dark sites (no internet on the cluster)
 
@@ -64,7 +88,7 @@ on the releases page.
 - The backends can ssh each other (the same path `weka debug pdsh` uses — if
   `sudo weka debug pdsh -- hostname` prints every backend, you are good). If
   host discovery fails (the tool prints why), pass `-hosts a,b,c`.
-- The remote ssh user can `sudo` without a password.
+- The remote ssh user is root, or can `sudo` without a password.
 - Freezing or reading the freeze window needs a logged-in WEKA CLI
   (`weka user login`); collection itself does not.
 - Outbound HTTPS for the upload.
@@ -80,8 +104,10 @@ instead. Once per run: the shipped ELF caches from the WEKA container image
 (~55 MB) and cluster metadata (`weka version`, `weka status`, container/process
 maps, traces config, freeze state, the window itself).
 
-`-estimate` is an upper bound: shards still being written are preallocated at
-64 MiB and shrink to their real size when they close.
+`-estimate` sums every selected file (v0.2.0 undercounted large hosts) and
+shows, per host, how it will be read and its lowest free space. It is an upper
+bound: shards still being written are preallocated at 64 MiB and shrink to
+their real size when they close.
 
 ## Flags
 
@@ -101,6 +127,8 @@ maps, traces config, freeze state, the window itself).
 -part-mib N       piece size in MiB (default 32, raised automatically for huge hosts)
 -stall DUR        skip a host that sends nothing for this long (default 3m)
 -drop NAME        add hosts to an earlier upload (the summary prints the command)
+-max-gib N        refuse runs larger than N GiB (default 100, 0 = no cap)
+-disk-guard-gib N stop if a host's /, /var/log, /tmp or /opt/weka loses N GiB while streaming (default 3)
 -dest DIR         dark site: where the tarball lands (default /tmp)
 -upload-file F    send an already-collected tarball (no cluster, no root)
 -version          print version
@@ -120,8 +148,11 @@ maps, traces config, freeze state, the window itself).
 ## Build from source
 
 ```bash
-CGO_ENABLED=0 go build -ldflags "-s -w -X main.version=0.2.0" -o offline_traces_uploader .
+CGO_ENABLED=0 go build -ldflags "-s -w -X main.version=0.2.1" -o offline_traces_uploader .
 go test ./...
 ```
+
+`rig_test.go` runs against a real sudo with I/O logging; it only runs inside a
+container set up for it (`OTU_SUDO_IOLOG_RIG=1`) and skips otherwise.
 
 Static binary, stdlib only; linux/amd64, linux/arm64, darwin/amd64, darwin/arm64.

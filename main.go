@@ -5,8 +5,11 @@
 // transfer path reuse the cluster's own fan-out mechanics (`weka debug pdsh`
 // resolves hosts from the cluster config; transfers ride the same plain-ssh
 // path pdsh itself uses). The remote ssh login is whatever user the cluster's
-// authorized_keys map to — usually NOT root — so every remote command runs
-// under its own sudo.
+// authorized_keys map to. When it is not root, the small listing commands
+// run under sudo, but the trace bytes themselves never pass through sudo:
+// a host with sudo I/O logging would keep a full copy of them in /var/log
+// (GRE-516). Every host is preflighted, and a disk watchdog stops the run if
+// any watched filesystem on a host shrinks while it streams.
 //
 // Two modes:
 //
@@ -66,6 +69,8 @@ type opts struct {
 	stall        time.Duration
 	drop         string
 	uploadFile   string
+	maxGiB       int
+	guardGiB     int
 }
 
 func logf(format string, a ...any) {
@@ -128,6 +133,8 @@ func main() {
 	flag.DurationVar(&o.stall, "stall", 3*time.Minute, "give up on a host that sends nothing for this long")
 	flag.StringVar(&o.drop, "drop", "", "add to an existing drop (re-collect failed hosts; the summary prints the exact command)")
 	flag.StringVar(&o.uploadFile, "upload-file", "", "upload an already-collected tarball (no cluster or root needed); use with -upload and -customer")
+	flag.IntVar(&o.maxGiB, "max-gib", 100, "refuse to collect more than this many GiB in one run (pick fewer -hosts or a narrower window; 0 = no cap)")
+	flag.IntVar(&o.guardGiB, "disk-guard-gib", 3, "stop the run if a host's /, /var/log, /tmp or /opt/weka loses more than this many GiB of free space while it streams")
 	flag.Parse()
 
 	if o.printVersion {
@@ -156,6 +163,9 @@ func main() {
 	}
 	if o.parallel < 1 || o.inflight < 1 || o.partMiB < 8 || o.stall < 10*time.Second {
 		die("-parallel/-inflight must be >= 1, -part-mib >= 8, -stall >= 10s")
+	}
+	if o.maxGiB < 0 || o.guardGiB < 1 {
+		die("-max-gib must be >= 0 and -disk-guard-gib >= 1")
 	}
 
 	if o.uploadFile != "" {
@@ -279,7 +289,7 @@ func main() {
 	}
 	prog.update(func(d *progressDoc) { d.State = "listing" })
 
-	logf("listing + sizing the window on every host...")
+	logf("checking, listing + sizing the window on every host...")
 	plans := planHosts(hosts, from.Unix(), to.Unix(), 8)
 	var total int64
 	for _, p := range plans {
@@ -289,6 +299,9 @@ func main() {
 		} else {
 			if len(p.files) == 0 {
 				logf("[%s] WARNING: no trace files found", p.name)
+			}
+			if p.env.iolog {
+				logf("[%s] note: sudo I/O logging is on for this login; only file listings go through sudo, the trace data does not", p.name)
 			}
 			total += p.est
 		}
@@ -307,10 +320,17 @@ func main() {
 				fmt.Printf("%-45s %14s  (%v)\n", p.name, "-", p.err)
 				continue
 			}
-			fmt.Printf("%-45s %14d  (%s, %d files)\n", p.name, p.est, humanBytes(p.est), len(p.files))
+			fmt.Printf("%-45s %14d  (%s, %d files; %s; min free %s)\n", p.name, p.est, humanBytes(p.est), len(p.files),
+				accessNote(p.env), minFree(p.env))
 		}
 		fmt.Printf("%-45s %14d  (%s)\n", "TOTAL", total, humanBytes(total))
+		if over := overCap(o, total); over != "" {
+			fmt.Println("\n" + over)
+		}
 		return
+	}
+	if over := overCap(o, total); over != "" {
+		die("%s", over)
 	}
 	logf("total to collect: %s across %d hosts", humanBytes(total), len(hosts))
 	prog.update(func(d *progressDoc) { d.EstTotal = total })
@@ -434,6 +454,11 @@ func runUpload(o opts, pc *parClient, dropName, dropPrefix, prefix string, plans
 		}
 	}()
 
+	// One host tripping the disk guard stops the whole run: the other hosts
+	// almost certainly share its configuration.
+	ctxAll, stopAll := context.WithCancel(context.Background())
+	defer stopAll()
+	var guardTrip atomic.Value
 	jobs := make(chan hostPlan)
 	var wg sync.WaitGroup
 	for w := 0; w < o.parallel; w++ {
@@ -441,7 +466,18 @@ func runUpload(o opts, pc *parClient, dropName, dropPrefix, prefix string, plans
 		go func() {
 			defer wg.Done()
 			for p := range jobs {
-				n, err := uploadHost(o, pc, dropPrefix, prefix, p, &uploadedAll)
+				var n int64
+				err := ctxAll.Err()
+				if err != nil {
+					logf("[%s] skipped: the run was stopped by the disk guard", p.name)
+					prog.hostDo(p.name, func(hp *hostProgress) { hp.State, hp.Error = "failed", "skipped: run stopped by the disk guard" })
+				} else {
+					n, err = uploadHost(ctxAll, o, pc, dropPrefix, prefix, p, &uploadedAll)
+					if errors.Is(err, errDiskGuard) && guardTrip.CompareAndSwap(nil, err.Error()) {
+						logf("DISK GUARD tripped on %s — stopping every host", p.name)
+						stopAll()
+					}
+				}
 				mu.Lock()
 				if err != nil {
 					failed = append(failed, p.name)
@@ -468,6 +504,13 @@ func runUpload(o opts, pc *parClient, dropName, dropPrefix, prefix string, plans
 
 	sort.Strings(failed)
 	el := time.Since(startAll).Round(time.Second)
+	if g, _ := guardTrip.Load().(string); g != "" {
+		logf("STOPPED by the disk guard: %s", g)
+		logf("Do NOT rerun on this cluster. Something on its hosts keeps a copy of the transfer;")
+		logf("check free space on every host listed above (df -h / /var/log /tmp) and send WEKA this output.")
+		prog.finish("failed", "stopped by the disk guard: "+oneLine(g))
+		return 4
+	}
 	if len(failed) == 0 {
 		logf("UPLOAD OK: all %d hosts, %s in %s — drop %s", okCount, humanBytes(okBytes), el, dropPrefix)
 		logf("WEKA sees it now in the Offline Traces dialog; nothing was written to this host's disk.")
@@ -487,11 +530,11 @@ func runUpload(o opts, pc *parClient, dropName, dropPrefix, prefix string, plans
 
 // uploadHost pipes one host's remote tar stream straight into a multipart
 // upload of <drop>/hosts/<host>.tar. Nothing is staged on disk.
-func uploadHost(o opts, pc *parClient, dropPrefix, prefix string, p hostPlan, uploadedAll *int64) (int64, error) {
-	return uploadHostWithPart(o, pc, dropPrefix, prefix, p, uploadedAll, pickPartSize(p.est, o.partMiB))
+func uploadHost(parent context.Context, o opts, pc *parClient, dropPrefix, prefix string, p hostPlan, uploadedAll *int64) (int64, error) {
+	return uploadHostWithPart(parent, o, pc, dropPrefix, prefix, p, uploadedAll, pickPartSize(p.est, o.partMiB))
 }
 
-func uploadHostWithPart(o opts, pc *parClient, dropPrefix, prefix string, p hostPlan, uploadedAll *int64, partSize int64) (int64, error) {
+func uploadHostWithPart(parent context.Context, o opts, pc *parClient, dropPrefix, prefix string, p hostPlan, uploadedAll *int64, partSize int64) (int64, error) {
 	h := p.name
 	started := time.Now()
 	prog.hostDo(h, func(hp *hostProgress) {
@@ -500,7 +543,7 @@ func uploadHostWithPart(o opts, pc *parClient, dropPrefix, prefix string, p host
 	})
 	logf("[%s] streaming %d files (~%s) to WEKA...", h, len(p.files), humanBytes(p.est))
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	pr, pw := io.Pipe()
 	var read int64
@@ -516,7 +559,7 @@ func uploadHostWithPart(o opts, pc *parClient, dropPrefix, prefix string, p host
 		var n int
 		var sz int64
 		if err == nil {
-			n, sz, err = streamHostIntoTar(ctx, tw, prefix, h, p.files, o.stall, &read)
+			n, sz, err = streamHostIntoTar(ctx, tw, prefix, h, p.env, p.files, o.stall, int64(o.guardGiB)<<30, &read)
 		}
 		if err == nil {
 			err = tw.Close()
@@ -570,6 +613,8 @@ func uploadHostWithPart(o opts, pc *parClient, dropPrefix, prefix string, p host
 	switch {
 	case r.err != nil && errors.Is(r.err, errStalled):
 		ferr, state = r.err, "stalled"
+	case r.err != nil && errors.Is(r.err, errDiskGuard):
+		ferr = r.err
 	case uerr != nil:
 		ferr = uerr
 	case r.err != nil:
@@ -633,10 +678,18 @@ func runLocal(o opts, cluster, stamp, prefix string, plans []hostPlan, total int
 		}
 		addBytesToTar(tw, []byte(strings.Join(p.files, "\n")+"\n"), prefix+"hosts/"+h+"/filelist.txt")
 		logf("[%s] streaming %d files (~%s)...", h, len(p.files), humanBytes(p.est))
-		n, sz, err := streamHostIntoTar(context.Background(), tw, prefix, h, p.files, o.stall, nil)
+		n, sz, err := streamHostIntoTar(context.Background(), tw, prefix, h, p.env, p.files, o.stall, int64(o.guardGiB)<<30, nil)
 		if err != nil {
 			logf("[%s] FAILED (%d files, %s in): %v", h, n, humanBytes(sz), err)
 			failed = append(failed, h)
+			if errors.Is(err, errDiskGuard) {
+				tw.Close()
+				f.Close()
+				die("STOPPED by the disk guard: %v\n"+
+					"  Do NOT rerun on this cluster. Something on its hosts keeps a copy of the transfer;\n"+
+					"  check free space on %s (df -h / /var/log /tmp) and send WEKA this output.\n"+
+					"  The partial tarball %s is incomplete — delete it.", err, h, out)
+			}
 			if !errors.Is(err, errStalled) && strings.Contains(err.Error(), "writing ") {
 				// a local write error (disk full) poisons the archive — stop
 				tw.Close()
@@ -720,4 +773,41 @@ func uploadFile(o opts) {
 	}
 	logf("UPLOAD OK: %s (%s in %s) — WEKA sees it in the Offline Traces dialog now",
 		object, humanBytes(fi.Size()), time.Since(start).Round(time.Second))
+}
+
+// accessNote says how a host is read, for -estimate.
+func accessNote(e hostEnv) string {
+	switch {
+	case e.priv == "":
+		return "root login"
+	case e.iolog:
+		return "sudo login, sudo I/O logging ON (data bypasses sudo)"
+	default:
+		return "sudo login"
+	}
+}
+
+// minFree is the smallest free space among the host's watched filesystems.
+func minFree(e hostEnv) string {
+	best, mnt := int64(-1), ""
+	for m, f := range e.mounts {
+		if best < 0 || f.avail < best {
+			best, mnt = f.avail, m
+		}
+	}
+	if best < 0 {
+		return "unknown"
+	}
+	return humanBytes(best) + " on " + mnt
+}
+
+// overCap explains a run over -max-gib, or returns "".
+func overCap(o opts, total int64) string {
+	if o.maxGiB == 0 || total <= int64(o.maxGiB)<<30 {
+		return ""
+	}
+	return fmt.Sprintf("this run would collect %s, over the %d GiB cap (-max-gib).\n"+
+		"  Pick only the hosts that matter (-hosts a,b,c) and the shortest window around the event\n"+
+		"  (-start/-end with -margin-min 0); -estimate shows per-host sizes. Raise -max-gib only\n"+
+		"  when WEKA asked for the full set.", humanBytes(total), o.maxGiB)
 }

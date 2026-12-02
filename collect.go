@@ -74,16 +74,201 @@ var sshArgs = []string{
 	"-o", "ServerAliveCountMax=4",
 }
 
-// Test seams: the tests swap ssh for a local shell and drop the sudo.
+// Bulk data NEVER passes through sudo. A host with sudo I/O logging
+// (`Defaults log_output`) keeps a copy of everything a sudo'd command writes
+// to stdout under /var/log/sudo-io: v0.2.0 streamed `sudo tar -cf -` and
+// filled /var/log on six production backends at JHU (GRE-516, 2026-12-02).
+//
+// So the remote side runs streamScript: tar (under sudo only when the login
+// is not root) writes into a named pipe in a private 0700 temp dir, and the
+// unprivileged session cats that pipe to ssh. sudo's own stdout carries
+// nothing; only tar's warnings reach an I/O log. The temp dir holds the pipe
+// and the file list (kilobytes) and is removed on every exit path.
+//
+// The file list rides inside the script as a quoted heredoc, so the remote
+// command is a plain `bash -s` whatever the login shell is.
+const streamScriptHead = `set -u
+PRIV="$1"
+d=$(mktemp -d /tmp/.offline_traces_uploader.XXXXXX) || { echo "cannot create a temp dir in /tmp" >&2; exit 90; }
+trap 'rm -rf "$d"' EXIT
+trap 'exit 129' HUP INT TERM
+cat > "$d/list" <<'OTU_FILE_LIST_EOF'
+`
+
+// sudo must not share a single file descriptor with the stream: with I/O
+// logging on it switches its stdout/stderr to non-blocking, and since that
+// flag lives on the shared pipe, cat's writes to ssh then fail with EAGAIN
+// mid-stream (seen on the rig, sudo 1.9.17). So sudo gets /dev/null for
+// stdin and stdout and a private pipe for stderr, relayed by its own cat.
+//
+// After tar ends, a non-blocking open of the pipe for writing releases a cat
+// still waiting in open() — the case where sudo or tar died before ever
+// opening it — and fails harmlessly (ENXIO) when cat is already gone.
+const streamScriptTail = `OTU_FILE_LIST_EOF
+mkfifo -m 600 "$d/fifo" || exit 91
+( $PRIV tar -cf "$d/fifo" ` + tarFlags + ` -T "$d/list" </dev/null >/dev/null 2> >(cat >&2)
+  echo $? > "$d/rc"
+  dd of="$d/fifo" oflag=nonblock conv=notrunc count=0 status=none </dev/null 2>/dev/null ) &
+cat "$d/fifo"
+wait
+rc=$(cat "$d/rc" 2>/dev/null) || rc=99
+exit "${rc:-99}"
+`
+
+const tarFlags = "--absolute-names --warning=no-file-changed --ignore-failed-read"
+
+func streamScript(files []string) string {
+	return streamScriptHead + strings.Join(files, "\n") + "\n" + streamScriptTail
+}
+
+// preflightScript reports, per host: login uid, login shell, whether sudo
+// works without a password and logs I/O, and free space on the filesystems
+// a misbehaving transfer could fill. Every sudo here gets </dev/null: with
+// log_input on, sudo reads its stdin, which is the rest of this script.
+const preflightScript = `u=$(id -u); echo "uid=$u"
+echo "shell=$(getent passwd "$(id -un)" | cut -d: -f7)"
+if [ "$u" != 0 ]; then
+  if sudo -n true </dev/null >/dev/null 2>&1; then echo sudo=ok; else echo sudo=fail; fi
+  if sudo -n -l </dev/null 2>/dev/null | grep -qiE 'log_output|log_input|log_servers|log_subcmds'; then echo iolog=on; else echo iolog=off; fi
+fi
+` + dfScript
+
+// dfScript prints "<mount> <avail-bytes> <size-bytes>" for the filesystems
+// holding /, /var/log, /tmp and /opt/weka, each once.
+const dfScript = `df -P -B1 / /var/log /tmp /opt/weka 2>/dev/null | awk 'NR>1 && !seen[$6]++ {print "df", $6, $4, $2}'
+`
+
+// Test seams: the tests swap ssh for a local shell.
 var (
 	sshCommand = func(ctx context.Context, host, remote string) *exec.Cmd {
 		args := append(append([]string{}, sshArgs...), host, remote)
 		return exec.CommandContext(ctx, "ssh", args...)
 	}
-	remoteTarCmd = "sudo tar -cf - --absolute-names --warning=no-file-changed --ignore-failed-read -T -"
-	remoteSelect = func(from, to int64) string { return fmt.Sprintf("sudo bash -s '%d' '%d'", from, to) }
-	remoteDuCmd  = "sudo xargs -r -d '\\n' du -cb 2>/dev/null | tail -1 | cut -f1"
+	// remoteStream returns the remote command and its stdin for one host's
+	// tar stream.
+	remoteStream = func(priv string, files []string) (string, string) {
+		return "bash -s -- " + shQuote(priv), streamScript(files)
+	}
+	remoteSelect = func(priv string, from, to int64) string {
+		return strings.TrimSpace(fmt.Sprintf("%s bash -s '%d' '%d'", priv, from, to))
+	}
+	// Apparent size of every listed file, summed. (v0.2.0 used `du -cb |
+	// tail -1`: xargs splits ~2,700 paths into several du runs and only the
+	// last run's total survived, so the estimate came out far too low.)
+	remoteSizeCmd = func(priv string) string {
+		return strings.TrimSpace(priv+" xargs -r -d '\\n' stat -c %s --") + ` 2>/dev/null | awk '{s+=$1} END {printf "%.0f\n", s}'`
+	}
+	remoteDfCmd = "bash -s"
+	// diskGuardPoll is how often the disk watchdog samples a streaming host.
+	diskGuardPoll = 5 * time.Second
 )
+
+func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+// hostEnv is what preflight learned about one host.
+type hostEnv struct {
+	priv   string // "" when the login is root, else "sudo -n"
+	iolog  bool   // sudo I/O logging is configured for the login user
+	mounts map[string]mountFree
+}
+
+type mountFree struct{ avail, size int64 }
+
+func parseDf(out string) map[string]mountFree {
+	m := map[string]mountFree{}
+	for _, l := range strings.Split(out, "\n") {
+		f := strings.Fields(l)
+		if len(f) != 4 || f[0] != "df" {
+			continue
+		}
+		var a, s int64
+		fmt.Sscanf(f[2], "%d", &a)
+		fmt.Sscanf(f[3], "%d", &s)
+		m[f[1]] = mountFree{a, s}
+	}
+	return m
+}
+
+// preflightHost decides how to read a host and refuses hosts where the
+// transfer itself would leave a copy behind.
+func preflightHost(host string) (hostEnv, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), listTimeout)
+	defer cancel()
+	cmd := sshCommand(ctx, host, "bash -s")
+	cmd.Stdin = strings.NewReader(preflightScript)
+	var se bytes.Buffer
+	cmd.Stderr = &se
+	out, err := cmd.Output()
+	if ctx.Err() == context.DeadlineExceeded {
+		return hostEnv{}, fmt.Errorf("preflight timed out after %s (host unresponsive?)", listTimeout)
+	}
+	if err != nil {
+		return hostEnv{}, fmt.Errorf("preflight: %v %s", err, firstLine(se.String()))
+	}
+	kv := map[string]string{}
+	for _, l := range strings.Split(string(out), "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(l), "="); ok {
+			kv[k] = v
+		}
+	}
+	env := hostEnv{mounts: parseDf(string(out))}
+	if strings.Contains(kv["shell"], "tlog") {
+		return env, fmt.Errorf("refused: the login shell is %s, a session recorder that would keep a copy of every byte streamed", kv["shell"])
+	}
+	switch {
+	case kv["uid"] == "0":
+	case kv["uid"] == "":
+		return env, fmt.Errorf("preflight: no answer from the host's shell (%s)", firstLine(string(out)+" "+se.String()))
+	case kv["sudo"] != "ok":
+		return env, fmt.Errorf("refused: the login is not root and passwordless sudo does not work there")
+	default:
+		env.priv, env.iolog = "sudo -n", kv["iolog"] == "on"
+	}
+	return env, nil
+}
+
+// diskGuard samples free space on a streaming host and reports the first
+// filesystem that shrank by more than limit bytes since the stream started
+// (or, already under 5% free, by more than 256 MiB). The stream writes
+// nothing on the host, so a shrinking disk means something there is
+// recording the transfer: stop before it fills.
+func diskSample(ctx context.Context, host string) (map[string]mountFree, error) {
+	cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	cmd := sshCommand(cctx, host, remoteDfCmd)
+	cmd.Stdin = strings.NewReader(dfScript)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	m := parseDf(string(out))
+	if len(m) == 0 {
+		return nil, fmt.Errorf("no df output")
+	}
+	return m, nil
+}
+
+func diskShrunk(base, now map[string]mountFree, limit int64) string {
+	mnts := make([]string, 0, len(now))
+	for m := range now {
+		mnts = append(mnts, m)
+	}
+	sort.Strings(mnts)
+	for _, m := range mnts {
+		b, ok := base[m]
+		if !ok {
+			continue
+		}
+		n := now[m]
+		drop := b.avail - n.avail
+		low := n.size > 0 && n.avail*20 < n.size
+		if drop > limit || (low && drop > 256<<20) {
+			return fmt.Sprintf("%s lost %s of free space during the stream (%s free of %s)",
+				m, humanBytes(drop), humanBytes(n.avail), humanBytes(n.size))
+		}
+	}
+	return ""
+}
 
 const (
 	cliTimeout  = 90 * time.Second // any single weka CLI call
@@ -247,12 +432,13 @@ func discoverHosts(o opts) []string {
 	return nil
 }
 
-// remoteFilelist runs the selection script on host via ssh+sudo, stdin-fed so
-// no quoting layer can eat it.
-func remoteFilelist(host string, from, to int64) ([]string, error) {
+// remoteFilelist runs the selection script on host via ssh (+sudo when the
+// login is not root), stdin-fed so no quoting layer can eat it. Its output
+// is the file list, kilobytes, so passing through sudo is fine.
+func remoteFilelist(host, priv string, from, to int64) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), listTimeout)
 	defer cancel()
-	cmd := sshCommand(ctx, host, remoteSelect(from, to))
+	cmd := sshCommand(ctx, host, remoteSelect(priv, from, to))
 	cmd.Stdin = strings.NewReader(selectScript)
 	var se bytes.Buffer
 	cmd.Stderr = &se
@@ -272,30 +458,36 @@ func remoteFilelist(host string, from, to int64) ([]string, error) {
 	return files, nil
 }
 
-func remoteDu(host string, files []string) int64 {
+func remoteSize(host, priv string, files []string) (int64, error) {
 	if len(files) == 0 {
-		return 0
+		return 0, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), listTimeout)
 	defer cancel()
-	cmd := sshCommand(ctx, host, remoteDuCmd)
+	cmd := sshCommand(ctx, host, remoteSizeCmd(priv))
 	cmd.Stdin = strings.NewReader(strings.Join(files, "\n") + "\n")
-	out, _ := cmd.Output()
+	out, err := cmd.Output()
+	if err != nil {
+		return 0, fmt.Errorf("sizing files: %v", err)
+	}
 	var n int64
-	fmt.Sscanf(strings.TrimSpace(string(out)), "%d", &n)
-	return n
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(out)), "%d", &n); err != nil || n <= 0 {
+		return 0, fmt.Errorf("sizing files: no total from the host (%q)", firstLine(string(out)))
+	}
+	return n, nil
 }
 
 type hostPlan struct {
 	name  string
+	env   hostEnv
 	files []string
 	est   int64
 	err   error
 }
 
-// planHosts lists and sizes every host in parallel (bounded), so the run
-// knows its total before it copies a byte — and a host that can't even be
-// listed is reported up front instead of hanging the run.
+// planHosts preflights, lists and sizes every host in parallel (bounded), so
+// the run knows its total before it copies a byte — and a host that can't
+// even be listed, or must not be read, is reported up front.
 func planHosts(hosts []string, from, to int64, parallel int) []hostPlan {
 	plans := make([]hostPlan, len(hosts))
 	sem := make(chan struct{}, parallel)
@@ -307,9 +499,12 @@ func planHosts(hosts []string, from, to int64, parallel int) []hostPlan {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			p := hostPlan{name: h}
-			p.files, p.err = remoteFilelist(h, from, to)
+			p.env, p.err = preflightHost(h)
 			if p.err == nil {
-				p.est = remoteDu(h, p.files)
+				p.files, p.err = remoteFilelist(h, p.env.priv, from, to)
+			}
+			if p.err == nil {
+				p.est, p.err = remoteSize(h, p.env.priv, p.files)
 			}
 			plans[i] = p
 		}(i, h)
@@ -388,24 +583,43 @@ func (l *lineLogger) lastLine() string {
 	return l.last
 }
 
-var errStalled = errors.New("stalled")
+var (
+	errStalled   = errors.New("stalled")
+	errDiskGuard = errors.New("stopped to protect the host's disks")
+)
 
-// streamHostIntoTar pulls `sudo tar` of the file list from host and re-emits
-// every entry into tw under <prefix>hosts/<host>/, renamed from its absolute
-// origin. Nothing is staged on disk. If the host sends nothing for `stall`
-// while we are waiting on it, the ssh is killed and errStalled returned.
-// read accumulates the bytes pulled off the host (progress reporting).
-func streamHostIntoTar(ctx context.Context, tw *tar.Writer, prefix, host string, files []string,
-	stall time.Duration, read *int64) (nfiles int, bytesOut int64, err error) {
+// streamHostIntoTar pulls a tar of the file list from host (see
+// streamScript: the bytes never pass through sudo) and re-emits every entry
+// into tw under <prefix>hosts/<host>/, renamed from its absolute origin.
+// Nothing is staged on disk, here or there. If the host sends nothing for
+// `stall` while we are waiting on it, the ssh is killed and errStalled
+// returned. If any of the host's watched filesystems shrinks by more than
+// guard bytes meanwhile, it is killed and errDiskGuard returned. read
+// accumulates the bytes pulled off the host (progress reporting).
+func streamHostIntoTar(ctx context.Context, tw *tar.Writer, prefix, host string, env hostEnv, files []string,
+	stall time.Duration, guard int64, read *int64) (nfiles int, bytesOut int64, err error) {
 	if read == nil {
 		read = new(int64)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := sshCommand(ctx, host, remoteTarCmd)
-	cmd.Stdin = strings.NewReader(strings.Join(files, "\n") + "\n")
+
+	// Disk watchdog: fresh baseline right before the stream starts.
+	base, berr := diskSample(ctx, host)
+	if berr != nil {
+		if len(env.mounts) == 0 {
+			return 0, 0, fmt.Errorf("%w: cannot read free space on %s (%v), so the stream could not be watched — not starting it", errDiskGuard, host, berr)
+		}
+		base = env.mounts
+	}
+	remote, stdin := remoteStream(env.priv, files)
+	cmd := sshCommand(ctx, host, remote)
+	cmd.Stdin = strings.NewReader(stdin)
 	ll := &lineLogger{prefix: "[" + host + "] "}
 	cmd.Stderr = ll
+	// Once ssh is killed, don't wait on anything else still holding its
+	// stdout/stderr.
+	cmd.WaitDelay = 3 * time.Second
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return 0, 0, err
@@ -413,6 +627,45 @@ func streamHostIntoTar(ctx context.Context, tw *tar.Writer, prefix, host string,
 	if err := cmd.Start(); err != nil {
 		return 0, 0, err
 	}
+	// stop kills the ssh AND closes our end of its stdout, so a blocked Read
+	// returns at once even if something on the far side still holds the pipe.
+	stop := func() {
+		cancel()
+		pipe.Close()
+	}
+	var guardMsg atomic.Value
+	guardDone := make(chan struct{})
+	defer close(guardDone)
+	go func() {
+		t := time.NewTicker(diskGuardPoll)
+		defer t.Stop()
+		misses := 0
+		for {
+			select {
+			case <-guardDone:
+				return
+			case <-t.C:
+			}
+			now, err := diskSample(ctx, host)
+			if err != nil {
+				if misses++; misses >= 3 {
+					guardMsg.Store(fmt.Sprintf("lost sight of the host's free space (%v)", err))
+					logf("[%s] DISK GUARD: cannot read free space for %d samples — stopping this host", host, misses)
+					stop()
+					return
+				}
+				continue
+			}
+			misses = 0
+			if why := diskShrunk(base, now, guard); why != "" {
+				guardMsg.Store(why)
+				logf("[%s] DISK GUARD: %s — stopping this host now", host, why)
+				stop()
+				return
+			}
+		}
+	}()
+
 	sr := &stallReader{r: pipe, total: read}
 	var stalled int32
 	wdDone := make(chan struct{})
@@ -427,7 +680,7 @@ func streamHostIntoTar(ctx context.Context, tw *tar.Writer, prefix, host string,
 				if d := sr.blockedFor(); d > stall {
 					atomic.StoreInt32(&stalled, 1)
 					logf("[%s] STALLED: no data for %s — dropping this host and moving on", host, d.Round(time.Second))
-					cancel() // CommandContext kills ssh
+					stop() // CommandContext kills ssh
 					return
 				}
 			}
@@ -437,6 +690,10 @@ func streamHostIntoTar(ctx context.Context, tw *tar.Writer, prefix, host string,
 		close(wdDone)
 		cancel()
 		cmd.Wait()
+		if m, _ := guardMsg.Load().(string); m != "" {
+			return nfiles, bytesOut, fmt.Errorf("%w: on %s %s (after %d files, %s)",
+				errDiskGuard, host, m, nfiles, humanBytes(bytesOut))
+		}
 		if atomic.LoadInt32(&stalled) == 1 {
 			return nfiles, bytesOut, fmt.Errorf("%w: no data from %s for %s (after %d files, %s)",
 				errStalled, host, stall, nfiles, humanBytes(bytesOut))
@@ -480,6 +737,10 @@ func streamHostIntoTar(ctx context.Context, tw *tar.Writer, prefix, host string,
 	io.Copy(io.Discard, sr)
 	close(wdDone)
 	werr := cmd.Wait()
+	if m, _ := guardMsg.Load().(string); m != "" {
+		return nfiles, bytesOut, fmt.Errorf("%w: on %s %s (after %d files, %s)",
+			errDiskGuard, host, m, nfiles, humanBytes(bytesOut))
+	}
 	if atomic.LoadInt64(read) == 0 {
 		// An empty stream also reads as a clean EOF — that is ssh or sudo
 		// failing before tar ever ran.
